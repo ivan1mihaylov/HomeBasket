@@ -1,8 +1,9 @@
 name: Validate
 
-# What HACS itself runs against a repository. Everything here must pass before
-# the repository can be listed in HACS by default, so it runs on every push and
-# once a night - HACS's own rules change without this repository changing.
+# What HACS itself runs against a repository, and the tests. Everything here must
+# pass before the repository can be listed in HACS by default, so it runs on
+# every push and once a night - HACS's own rules change without this repository
+# changing.
 on:
   push:
   pull_request:
@@ -26,5 +27,21 @@ jobs:
     name: hassfest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: home-assistant/actions/hassfest@master
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Run the tests
+        run: |
+          for test in tests/test_*.py; do
+            echo "::group::$test"
+            python "$test" || exit 1
+            echo "::endgroup::"
+          done
