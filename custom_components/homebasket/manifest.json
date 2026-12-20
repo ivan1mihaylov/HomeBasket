@@ -1,6 +1,9 @@
 {
   "domain": "homebasket",
   "name": "HomeBasket",
+  "categories": [
+    "productivity_information.shopping_groceries"
+  ],
   "codeowners": [
     "@ivan1mihaylov"
   ],

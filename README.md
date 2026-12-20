@@ -71,12 +71,18 @@ type in yourself are kept exactly as typed, in any language.
 
 ## Installation
 
-### HACS (custom repository)
+### Marketplace (custom repository)
 
-1. HACS → ⋮ → **Custom repositories**
-2. URL `https://github.com/ivan1mihaylov/HomeBasket`, type **Integration**
-3. Install **HomeBasket**, then restart Home Assistant
-4. **Settings → Devices & Services → Add Integration → HomeBasket**
+Since Home Assistant 2026.11, HACS is part of Home Assistant as the
+**Marketplace**. Home Assistant 2026.12.2 or later is recommended: earlier
+versions use a JSON library with critical security flaws.
+
+1. **Settings → Marketplace** → add `https://github.com/ivan1mihaylov/HomeBasket`
+   as a custom repository of type **Integration**. Custom repositories need the
+   Marketplace connected to GitHub. With HACS on an older Home Assistant:
+   HACS → ⋮ → **Custom repositories**, the same URL, type **Integration**.
+2. Install **HomeBasket**, then restart Home Assistant
+3. **Settings → Devices & Services → Add Integration → HomeBasket**
 
 ### Manual
 
@@ -425,6 +431,9 @@ python3 tests/test_shopping_list.py  # where a scanned product ends up
 The first covers the same label read as UPC-A and as EAN-13. The second walks a
 scan onto a to-do list, onto a HomeBasket Lists list, and through every way
 HomeBasket Lists can be missing, old or broken.
+
+**Validate** runs the HACS checks, hassfest and these tests on every push and
+pull request.
 
 ## Credits
 
