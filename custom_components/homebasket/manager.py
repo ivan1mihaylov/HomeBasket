@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
 from . import openfoodfacts
@@ -45,6 +47,16 @@ _LOGGER = logging.getLogger(__name__)
 # shopping list - shows up wherever someone is looking.
 RECENT_LIMIT = 8
 
+# Barcodes the databases could not be asked about are asked again this often,
+# a few at a time, until the databases answer one way or the other.
+RETRY_INTERVAL = timedelta(minutes=30)
+RETRY_BATCH = 10
+
+# After the databases fail to answer, lookups that only fill in a detail - what
+# kind of thing an already named product is - wait this long, so that scanning
+# with no internet does not wait for a timeout on every beep.
+QUIET_AFTER_FAILURE = timedelta(minutes=10)
+
 
 class HomeBasketManager:
     """Owns the mapping store and turns scanned codes into shopping list items."""
@@ -66,6 +78,12 @@ class HomeBasketManager:
         self.last_scan: dict[str, Any] | None = None
         self.recent: list[dict[str, Any]] = []
         self._unsubscribes: list[Any] = []
+        # How the databases have been answering, for diagnostics.
+        self.lookups: dict[str, Any] = {
+            "last_answer": None,
+            "last_failure": None,
+            "last_error": None,
+        }
 
     # ------------------------------------------------------------------
     # Options
@@ -111,11 +129,17 @@ class HomeBasketManager:
                 self.hass.bus.async_listen(event_name, self._async_handle_event)
             )
             _LOGGER.debug("HomeBasket listening for '%s' events", event_name)
+        self._unsubscribes.append(
+            async_track_time_interval(
+                self.hass, self._async_retry_lookups, RETRY_INTERVAL
+            )
+        )
 
     async def async_unload(self) -> None:
         """Stop listening."""
         while self._unsubscribes:
             self._unsubscribes.pop()()
+        await self.store.async_flush()
 
     async def _async_handle_event(self, event: Event) -> None:
         """Handle a scan event fired by an external barcode scanner."""
@@ -164,6 +188,8 @@ class HomeBasketManager:
             "increased": False,
             "quantity": None,
             "list": None,
+            # The databases could not be asked; the code is asked about again.
+            "lookup_failed": False,
             "source": source,
             "timestamp": dt_util.utcnow().isoformat(),
         }
@@ -185,18 +211,10 @@ class HomeBasketManager:
             )
             await self.store.async_record_scan(code)
         elif self.use_openfoodfacts:
-            if (product := await self.async_fetch_details(code)) is not None:
-                await self.store.async_save_mapping(
-                    code,
-                    product["label"],
-                    brand=product.get("brand"),
-                    category=product.get("category"),
-                    image=product.get("image"),
-                    kind=product.get("kind"),
-                    source=KIND_SOURCES.get(
-                        product.get("kind"), SOURCE_OPENFOODFACTS
-                    ),
-                )
+            product, failed = await self.async_lookup_code(code)
+            result["lookup_failed"] = failed
+            if product is not None:
+                await self._async_save_found(code, product)
                 await self.store.async_record_scan(code)
                 result.update(
                     name=product["label"],
@@ -208,7 +226,9 @@ class HomeBasketManager:
                 )
 
         if result["status"] == STATUS_UNKNOWN:
-            await self.store.async_add_pending(code)
+            await self.store.async_add_pending(
+                code, lookup_failed=bool(result.get("lookup_failed"))
+            )
             if self.add_unknown:
                 result["name"] = code
 
@@ -268,8 +288,17 @@ class HomeBasketManager:
 
         primary, mapping = resolved
         kind = mapping.get("kind")
-        if kind is None and self.use_openfoodfacts:
-            kind = (await self.async_fetch_details(primary) or {}).get("kind")
+        if (
+            kind is None
+            and self.use_openfoodfacts
+            and not self._quiet()
+            and self.store.kind_due(primary)
+        ):
+            details, failed = await self.async_lookup_code(primary)
+            if details is not None:
+                kind = details.get("kind")
+            elif not failed:
+                await self.store.async_kind_unknown(primary)
         return kind
 
     async def async_add_to_list(
@@ -423,16 +452,77 @@ class HomeBasketManager:
             # database has ever heard of. Asking would be asking about nothing.
             return None
 
+        return (await self.async_lookup_code(code))[0]
+
+    async def async_lookup_code(self, code: str) -> tuple[dict[str, Any] | None, bool]:
+        """Ask the databases about a code: (what they know, whether one failed).
+
+        The second value is True when no database knew the code and one of them
+        could not be asked - so "not found" may only mean "not found yet".
+        """
+        if is_local(code):
+            return None, False
+
         known = (self.store.get(code) or {}).get("kind")
-        details = await openfoodfacts.async_fetch(
-            self.hass, code, self.language, kind=known
-        )
+        try:
+            details = await openfoodfacts.async_fetch(
+                self.hass, code, self.language, kind=known
+            )
+        except openfoodfacts.LookupFailed as err:
+            self.lookups["last_failure"] = dt_util.utcnow().isoformat()
+            self.lookups["last_error"] = str(err)
+            return None, True
+
+        self.lookups["last_answer"] = dt_util.utcnow().isoformat()
         if details is not None:
             await self.details.async_set(code, details)
             # A product named by hand learns what it is the first time it is
             # looked up.
             await self.store.async_set_kind(code, details.get("kind"))
-        return details
+        return details, False
+
+    def _quiet(self) -> bool:
+        """Return whether the databases failed so recently that a detail can wait."""
+        failed = dt_util.parse_datetime(self.lookups["last_failure"] or "")
+        answered = dt_util.parse_datetime(self.lookups["last_answer"] or "")
+        if failed is None or (answered is not None and answered > failed):
+            return False
+        return dt_util.utcnow() - failed < QUIET_AFTER_FAILURE
+
+    async def _async_save_found(self, code: str, product: dict[str, Any]) -> None:
+        """Save what the databases know about a barcode as a product."""
+        await self.store.async_save_mapping(
+            code,
+            product["label"],
+            brand=product.get("brand"),
+            category=product.get("category"),
+            image=product.get("image"),
+            kind=product.get("kind"),
+            source=KIND_SOURCES.get(product.get("kind"), SOURCE_OPENFOODFACTS),
+        )
+
+    async def _async_retry_lookups(self, _now: Any = None) -> None:
+        """Ask again about barcodes the databases could not be asked about.
+
+        One that is found becomes a product, as if it had been found when it
+        was scanned; one that nobody knows stays waiting for a name.
+        """
+        if not self.use_openfoodfacts:
+            return
+        changed = False
+        for code in self.store.failed_lookups()[:RETRY_BATCH]:
+            product, failed = await self.async_lookup_code(code)
+            if failed:
+                # Still down: the rest would only wait for the same timeouts.
+                break
+            if product is not None:
+                await self._async_save_found(code, product)
+                _LOGGER.info("%s is %s after all", code, product["label"])
+            else:
+                await self.store.async_lookup_answered(code)
+            changed = True
+        if changed:
+            self.async_notify_updated()
 
     async def async_set_photo(self, code: str, photo: str | None) -> None:
         """Store or clear the picture someone took of a product."""

@@ -9,7 +9,7 @@ does not know shows up, it asks the whole Open Food Facts family — then
 remembers the answer, so the second scan of the same product is instant and
 offline.
 
-| Asked in order | Knows | Kind |
+| In order of preference | Knows | Kind |
 | --- | --- | --- |
 | [Open Food Facts](https://world.openfoodfacts.org/) | groceries | `food` |
 | [Open Beauty Facts](https://world.openbeautyfacts.org/) | cosmetics | `beauty` |
@@ -19,9 +19,20 @@ offline.
 Which one knew the barcode is what a product turns out to be: it carries that as
 its **kind**, and the card shows each one the fields it actually has —
 Nutri-Score and nutrition for a yoghurt, ingredients for a shampoo, origin and
-packaging for a lamp. A re-lookup goes straight back to the database that knew
-it. A product learned before kinds existed gets one the next time it is
-scanned, once, and keeps it.
+packaging for a lamp. The four are asked at the same time, and when more than
+one knows a barcode the first in the table wins — an unknown barcode costs the
+slowest answer, not all four added up. A re-lookup goes straight back to the
+database that knew it.
+
+A product without a kind — learned before kinds existed, or named by hand —
+is asked about the next time it is scanned. If no database knows it, it is
+left alone for a month before it is asked again, so scanning it never waits
+for the internet.
+
+When a database does not answer (no internet, a timeout, an error) and none of
+the others knows the barcode, that is not taken for "unknown": the code waits
+in the card marked **Looking again**, and HomeBasket asks again by itself every
+30 minutes until the databases answer. It can still be named by hand meanwhile.
 
 ```
         scan
@@ -31,7 +42,7 @@ scanned, once, and keeps it.
           │ no                           │
           ▼                              │
    the Open Food Facts ──found──▶ remember ┤
-   family, in turn                        │
+   family, all at once                    │
           │ not found                    │
           ▼                              ▼
    waits in the card            shopping list  ──▶  ✅
@@ -98,7 +109,7 @@ Everything is configured in the UI, and can be changed later through
 | --- | --- |
 | **Shopping list** | The `todo.*` entity scanned products are added to. Can be left empty when a HomeBasket Lists list is chosen instead. |
 | **HomeBasket Lists list** | Only shown when [HomeBasket Lists](https://github.com/ivan1mihaylov/HomeBasket-Lists) is installed: scans go on that list instead of the to-do entity. |
-| **Look unknown barcodes up on Open Food Facts** | Off runs fully offline. On, a barcode is looked for in all four databases above, in that order. |
+| **Look unknown barcodes up on Open Food Facts** | Off runs fully offline. On, a barcode is looked for in all four databases above at once, the first in that order winning. |
 | **Add unidentified barcodes to the list as-is** | Off by default; unidentified codes wait in the card instead of putting a raw number on your list. |
 | **Preferred product name language** | Two letter code, e.g. `bg`. Falls back to the international name. |
 | **Scanner events to listen for** | Comma separated. Default `barcode_scanned`. |
@@ -420,17 +431,26 @@ curl https://your-ha/api/homebasket/product/3800123456789 \
 
 ## Development
 
-The barcode dictionary has a test that runs without Home Assistant:
+The barcode dictionary and the scan pipeline have tests that run without Home
+Assistant:
 
 ```bash
 python3 tests/test_store.py          # what a barcode resolves to, and products without one
 python3 tests/test_lookup.py         # which database a barcode is looked for in
 python3 tests/test_shopping_list.py  # where a scanned product ends up
+python3 tests/test_offline.py        # databases that are down, or know nothing
 ```
 
 The first covers the same label read as UPC-A and as EAN-13. The second walks a
 scan onto a to-do list, onto a HomeBasket Lists list, and through every way
-HomeBasket Lists can be missing, old or broken.
+HomeBasket Lists can be missing, old or broken. The last scans with the
+databases down, asks again by itself, and checks a product named by hand is not
+looked up on every scan.
+
+For an issue report, **Settings → Devices & services → HomeBasket → ⋮ →
+Download diagnostics** gives the settings, how many products there are, how
+the databases have been answering and the last scans — counts, not your
+products' names.
 
 **Validate** runs the HACS checks, hassfest and these tests on every push and
 pull request.

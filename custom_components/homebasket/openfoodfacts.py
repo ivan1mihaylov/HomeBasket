@@ -3,6 +3,9 @@
 A barcode is looked for in Open Food Facts, then Open Beauty Facts, then Open
 Pet Food Facts, and finally Open Products Facts - the same API and the same
 shape in all four. Which one answered is what a product turns out to be.
+
+The four are asked at the same time and the first in that order wins, so an
+unknown barcode costs the slowest answer rather than all four added up.
 """
 
 from __future__ import annotations
@@ -20,6 +23,18 @@ from homeassistant.util import dt as dt_util
 from .const import KIND_BEAUTY, KIND_FOOD, KIND_PETFOOD, KIND_PRODUCT, VERSION
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class LookupFailed(Exception):
+    """No database knew the barcode, and at least one of them did not answer.
+
+    Not the same as "nobody knows it": the product may well be in the database
+    that was down, so the barcode is worth asking about again later.
+    """
+
+
+class _Unavailable(Exception):
+    """One database did not give an answer: a timeout, an error, a refusal."""
 
 # The four databases of the Open Food Facts family, in the order a barcode is
 # looked for: the common case first, the catch-all last.
@@ -179,25 +194,47 @@ async def async_fetch(
 ) -> dict[str, Any] | None:
     """Fetch everything the Open Food Facts family knows about a barcode.
 
-    Open Food Facts is asked first and Open Products Facts after it, unless
-    `kind` says which one answered last time - a re-lookup should not walk the
-    whole family again. Returns None when neither knows the barcode.
+    When `kind` says which database answered last time, that one is asked on
+    its own first - a re-lookup should not ask the whole family again. The
+    rest are asked together, and the first in the family's order that knows
+    the barcode wins.
+
+    Returns None when no database knows the barcode. Raises LookupFailed when
+    none knew it but one of them did not answer, so the caller can tell "not
+    in any database" from "could not ask".
     """
     language = _language(language)
-    order = [kind] if kind in SITES else []
-    order += [name for name in SITES if name not in order]
+    failures: list[str] = []
 
-    for name in order:
-        found = await _async_fetch_from(hass, SITES[name], name, code, language)
+    async def ask(name: str) -> dict[str, Any] | None:
+        try:
+            return await _async_fetch_from(hass, SITES[name], name, code, language)
+        except _Unavailable as err:
+            failures.append(str(err))
+            return None
+
+    rest = list(SITES)
+    if kind in SITES:
+        if (found := await ask(kind)) is not None:
+            return found
+        rest.remove(kind)
+
+    for found in await asyncio.gather(*(ask(name) for name in rest)):
         if found is not None:
             return found
+    if failures:
+        raise LookupFailed("; ".join(failures))
     return None
 
 
 async def _async_fetch_from(
     hass: HomeAssistant, host: str, kind: str, code: str, language: str | None
 ) -> dict[str, Any] | None:
-    """Ask one of the databases about a barcode."""
+    """Ask one of the databases about a barcode.
+
+    Returns None when the database does not know it, and raises _Unavailable
+    when it could not be asked.
+    """
     session = async_get_clientsession(hass)
 
     try:
@@ -213,7 +250,10 @@ async def _async_fetch_from(
         payload = await response.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
         _LOGGER.warning("%s lookup for %s failed: %s", host, code, err)
-        return None
+        raise _Unavailable(f"{host}: {err or type(err).__name__}") from err
+
+    if not isinstance(payload, dict):
+        raise _Unavailable(f"{host}: unexpected answer")
 
     if payload.get("status") != 1:
         return None
@@ -285,7 +325,11 @@ async def async_lookup(
     hass: HomeAssistant, code: str, language: str | None = None
 ) -> dict[str, Any] | None:
     """Return just the fields a scan needs: name, brand, category and image."""
-    if (details := await async_fetch(hass, code, language)) is None:
+    try:
+        details = await async_fetch(hass, code, language)
+    except LookupFailed:
+        return None
+    if details is None:
         return None
     return {
         "name": details["label"],

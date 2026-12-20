@@ -26,7 +26,8 @@ for name in (
 
 sys.modules["homeassistant.core"].HomeAssistant = object
 sys.modules["homeassistant.util"].dt = types.SimpleNamespace(
-    utcnow=lambda: datetime.datetime(2026, 1, 1)
+    utcnow=lambda: datetime.datetime(2026, 1, 1),
+    parse_datetime=lambda value: datetime.datetime.fromisoformat(value) if value else None,
 )
 
 
@@ -41,6 +42,9 @@ class _Store:
 
     async def async_save(self, data) -> None:
         self.data = data
+
+    def async_delay_save(self, data_func, delay=0) -> None:
+        self.data = data_func()
 
 
 sys.modules["homeassistant.helpers.storage"].Store = _Store

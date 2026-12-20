@@ -21,6 +21,7 @@ for name in (
     "homeassistant.helpers",
     "homeassistant.helpers.aiohttp_client",
     "homeassistant.helpers.dispatcher",
+    "homeassistant.helpers.event",
     "homeassistant.helpers.storage",
     "homeassistant.config_entries",
     "homeassistant.util",
@@ -39,11 +40,15 @@ sys.modules["homeassistant.config_entries"].ConfigEntry = object
 sys.modules["homeassistant.helpers.dispatcher"].async_dispatcher_send = (
     lambda *a, **k: None
 )
+sys.modules["homeassistant.helpers.event"].async_track_time_interval = (
+    lambda hass, action, interval: lambda: None
+)
 sys.modules["homeassistant.helpers.aiohttp_client"].async_get_clientsession = (
     lambda hass: None
 )
 sys.modules["homeassistant.util"].dt = types.SimpleNamespace(
-    utcnow=lambda: datetime.datetime(2026, 1, 1)
+    utcnow=lambda: datetime.datetime(2026, 1, 1),
+    parse_datetime=lambda value: datetime.datetime.fromisoformat(value) if value else None,
 )
 
 
@@ -56,6 +61,9 @@ class _Store:
 
     async def async_save(self, data) -> None:
         self.data = data
+
+    def async_delay_save(self, data_func, delay=0) -> None:
+        self.data = data_func()
 
 
 sys.modules["homeassistant.helpers.storage"].Store = _Store
@@ -222,9 +230,9 @@ async def main() -> None:
     async def pretend_lookup(code):
         asked.append(code)
         await paired.store.async_set_kind(code, "food")
-        return {"kind": "food"}
+        return {"kind": "food"}, False
 
-    paired.async_fetch_details = pretend_lookup
+    paired.async_lookup_code = pretend_lookup
     await paired.async_add_to_list("Кисело мляко", code="128")
     check("one with no kind yet is looked up for it", lists.calls[-1].get("type"), "food")
 
@@ -324,9 +332,9 @@ async def main() -> None:
     # Looking it up gives it one, and the store keeps it.
     async def pretend_lookup(code):
         await old_one.store.async_set_kind(code, "food")
-        return {"kind": "food"}
+        return {"kind": "food"}, False
 
-    old_one.async_fetch_details = pretend_lookup
+    old_one.async_lookup_code = pretend_lookup
     scanned = await old_one.async_handle_code("3800011000000", add_to_list=False)
     check("scanning it settles what it is", scanned["kind"], "food")
     check(
