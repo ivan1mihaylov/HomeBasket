@@ -172,10 +172,11 @@ async def websocket_lookup(
 ) -> None:
     """Look a code up online without touching the list or the dictionary."""
     manager = _manager(hass)
-    details = await manager.async_fetch_details(msg["code"])
+    details, failed = await manager.async_lookup_code(msg["code"])
     connection.send_result(
         msg["id"],
-        {"found": False}
+        # lookup_failed: no database knew it and one could not be asked.
+        {"found": False, "lookup_failed": failed}
         if details is None
         else {
             "found": True,
@@ -290,8 +291,10 @@ async def websocket_details(
             connection.send_result(msg["id"], {"details": None, "cached": False})
             return
 
-    details = await manager.async_fetch_details(code)
-    connection.send_result(msg["id"], {"details": details, "cached": False})
+    details, failed = await manager.async_lookup_code(code)
+    connection.send_result(
+        msg["id"], {"details": details, "cached": False, "lookup_failed": failed}
+    )
 
 
 @ws.websocket_command(

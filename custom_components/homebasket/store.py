@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -31,6 +32,15 @@ ALIAS_KEY = "alias_of"
 # barcode added later is attached to it like any other, so the product keeps
 # its name, picture and shop, and scanning finds it.
 LOCAL_PREFIX = "local:"
+
+# Scan counters change on every scan and matter little, so they are written a
+# little later, together, rather than rewriting the whole dictionary on every
+# beep. Home Assistant writes anything still waiting when it stops.
+SAVE_DELAY = 30
+
+# A product no database knew is asked about again after this many days - one
+# may have learnt it since - rather than on every scan.
+KIND_RECHECK_DAYS = 30
 
 
 def is_local(code: Any) -> bool:
@@ -85,6 +95,7 @@ class MappingStore:
         )
         self._mappings: dict[str, dict[str, Any]] = {}
         self._pending: dict[str, dict[str, Any]] = {}
+        self._unsaved = False
 
     async def async_load(self) -> None:
         """Load the stored data from disk."""
@@ -92,10 +103,28 @@ class MappingStore:
         self._mappings = dict(data.get("mappings") or {})
         self._pending = dict(data.get("pending") or {})
 
+    def _data(self) -> dict[str, Any]:
+        # Called whenever the file is written, delayed or not: what it returns
+        # is on its way to disk.
+        self._unsaved = False
+        return {"mappings": self._mappings, "pending": self._pending}
+
     async def _async_save(self) -> None:
-        await self._store.async_save(
-            {"mappings": self._mappings, "pending": self._pending}
-        )
+        await self._store.async_save(self._data())
+
+    def _async_save_later(self) -> None:
+        """Write soon, together with whatever else changes meanwhile."""
+        self._unsaved = True
+        self._store.async_delay_save(self._data, SAVE_DELAY)
+
+    async def async_flush(self) -> None:
+        """Write now what is waiting to be written, before the entry goes away.
+
+        A reload would otherwise read the file before the delayed write lands,
+        and the next save would drop the scans in between.
+        """
+        if self._unsaved:
+            await self._async_save()
 
     @property
     def mappings(self) -> dict[str, dict[str, Any]]:
@@ -363,18 +392,60 @@ class MappingStore:
         entry = resolved[1]
         entry["scan_count"] = entry.get("scan_count", 0) + 1
         entry["last_scanned"] = dt_util.utcnow().isoformat()
-        await self._async_save()
+        self._async_save_later()
 
-    async def async_add_pending(self, code: str) -> None:
-        """Remember a code we could not identify so the card can ask for a name."""
+    async def async_add_pending(self, code: str, *, lookup_failed: bool = False) -> None:
+        """Remember a code we could not identify so the card can ask for a name.
+
+        `lookup_failed` says the databases could not be asked, rather than
+        that they do not know it: such a code is asked about again later.
+        """
         code = normalize_code(code)
         if self.resolve(code) is not None:
             return
         entry = self._pending.get(code, {"scan_count": 0})
         entry["scan_count"] = entry.get("scan_count", 0) + 1
         entry["last_scanned"] = dt_util.utcnow().isoformat()
+        if lookup_failed:
+            entry["lookup_failed"] = entry["last_scanned"]
+        else:
+            entry.pop("lookup_failed", None)
         self._pending[code] = entry
-        await self._async_save()
+        self._async_save_later()
+
+    def failed_lookups(self) -> list[str]:
+        """Return the waiting codes the databases could not be asked about."""
+        return [code for code, entry in self._pending.items() if entry.get("lookup_failed")]
+
+    async def async_lookup_answered(self, code: str) -> None:
+        """The databases were asked about a waiting code, and none knows it."""
+        if (entry := self._pending.get(normalize_code(code))) is None:
+            return
+        if entry.pop("lookup_failed", None) is not None:
+            self._async_save_later()
+
+    def kind_due(self, code: str) -> bool:
+        """Return whether a product without a kind is worth asking about now.
+
+        One no database knew - typically named by hand - is asked again only
+        after KIND_RECHECK_DAYS, not on every scan.
+        """
+        if (resolved := self.resolve(code)) is None:
+            return False
+        entry = resolved[1]
+        if entry.get("kind"):
+            return False
+        checked = dt_util.parse_datetime(entry.get("kind_checked") or "")
+        return checked is None or dt_util.utcnow() - checked > timedelta(
+            days=KIND_RECHECK_DAYS
+        )
+
+    async def async_kind_unknown(self, code: str) -> None:
+        """Remember that no database knew what a product is, and when."""
+        if (resolved := self.resolve(code)) is None:
+            return
+        resolved[1]["kind_checked"] = dt_util.utcnow().isoformat()
+        self._async_save_later()
 
     async def async_import(
         self, mappings: dict[str, Any], *, overwrite: bool = False

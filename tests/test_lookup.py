@@ -2,8 +2,8 @@
 
 Open Food Facts knows groceries, Open Beauty Facts cosmetics, Open Pet Food
 Facts what the cat eats, and Open Products Facts everything else. A barcode is
-looked for in all four, and which one answered is what a product turns out to
-be:
+looked for in all four at once, the first in that order that knows it wins,
+and which one answered is what a product turns out to be:
 
     python3 tests/test_lookup.py
 """
@@ -87,6 +87,8 @@ NOTHING = {"status": 0}
 
 ANSWERS = {}
 ASKED: list[str] = []
+DELAY = {"seconds": 0.0}
+DOWN = "down"  # an answer that stands for a database not answering
 
 
 class FakeResponse:
@@ -107,6 +109,9 @@ class FakeSession:
         ASKED.append(host)
         if host not in ANSWERS:
             raise AssertionError(f"asked an unexpected host: {host}")
+        await asyncio.sleep(DELAY["seconds"])
+        if ANSWERS[host] == DOWN:
+            raise aiohttp.ClientError("Cannot connect to host")
         return FakeResponse(ANSWERS[host])
 
 
@@ -142,37 +147,61 @@ async def _ready(value):
 
 
 async def main() -> None:
+    ALL = [FOOD_HOST, BEAUTY_HOST, PET_HOST, THING_HOST]
+
     found = await fetch(**{**NOWHERE, FOOD_HOST: FOOD})
     check("a grocery is found in Open Food Facts", found["kind"], "food")
-    check("...and nothing else is asked", ASKED, [FOOD_HOST])
+    check("...all four are asked, in the family's order", ASKED, ALL)
     check("...with the brand in front of the name", found["label"], "Vereya Fresh milk 1 l")
     check("...and its nutrition", found["grades"]["nutriscore"], "b")
     check("...linking to the right site", found["url"], f"https://{FOOD_HOST}/product/123")
 
     found = await fetch(**{**NOWHERE, BEAUTY_HOST: SHAMPOO})
     check("a cosmetic is found in Open Beauty Facts", found["kind"], "beauty")
-    check("...after food, and no further", ASKED, [FOOD_HOST, BEAUTY_HOST])
     check("...with its ingredients", found["ingredients"], "Aqua, Sodium laureth sulfate")
 
     found = await fetch(**{**NOWHERE, PET_HOST: KIBBLE})
     check("what the cat eats is found in Open Pet Food Facts", found["kind"], "petfood")
-    check("...after the other two", ASKED, [FOOD_HOST, BEAUTY_HOST, PET_HOST])
     check("...and it has nutrition like any food", len(found["nutriments"]), 1)
 
     found = await fetch(**{**NOWHERE, THING_HOST: THING})
     check("everything else is found in Open Products Facts", found["kind"], "product")
-    check("...which is asked last", ASKED, [FOOD_HOST, BEAUTY_HOST, PET_HOST, THING_HOST])
     check("...and it is the thing it found", found["label"], "Sinsay 864GL-82X-ONE")
     check("...with no nutrition to speak of", found["nutriments"], [])
     check("...and no scores", found["grades"]["nutriscore"], None)
     check("...linking to the site that knew it", found["url"], f"https://{THING_HOST}/product/123")
 
+    found = await fetch(**{**NOWHERE, BEAUTY_HOST: SHAMPOO, THING_HOST: THING})
+    check("when two know it, the first in the family's order wins", found["kind"], "beauty")
+
     found = await fetch(**NOWHERE)
     check("a barcode none of them knows is unknown", found, None)
+    check("...after asking all four", ASKED, ALL)
+
+    # --- asked together, not one after another -----------------------------
+    DELAY["seconds"] = 0.2
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    found = await fetch(**NOWHERE)
+    took = loop.time() - started
+    DELAY["seconds"] = 0.0
+    check("four slow databases cost one wait, not four", took < 0.5, True)
+
+    # --- a database that does not answer ------------------------------------
+    found = await fetch(**{**NOWHERE, FOOD_HOST: DOWN, THING_HOST: THING})
+    check("one database down does not hide what another knows", found["kind"], "product")
+
+    try:
+        await fetch(**{**NOWHERE, FOOD_HOST: DOWN})
+    except openfoodfacts.LookupFailed as err:
+        check("nobody knows it, but one did not answer: the lookup failed", FOOD_HOST in str(err), True)
+    else:
+        raise AssertionError("a database that did not answer was taken for 'not found'")
+
     check(
-        "...after asking all four",
-        ASKED,
-        [FOOD_HOST, BEAUTY_HOST, PET_HOST, THING_HOST],
+        "...while the quick lookup a scan uses still just says nothing",
+        await openfoodfacts.async_lookup(None, "123", "en"),
+        None,
     )
 
     # A re-lookup of something already known goes straight to its database.
@@ -182,6 +211,13 @@ async def main() -> None:
     found = await openfoodfacts.async_fetch(None, "123", "en", kind="product")
     check("a known thing is looked up where it was found", ASKED, [THING_HOST])
     check("...and comes back the same", found["kind"], "product")
+
+    ANSWERS.clear()
+    ANSWERS.update({**NOWHERE, BEAUTY_HOST: SHAMPOO})
+    ASKED.clear()
+    found = await openfoodfacts.async_fetch(None, "123", "en", kind="product")
+    check("one gone from where it was found is looked for in the rest", found["kind"], "beauty")
+    check("...its old database first, then the others together", ASKED, [THING_HOST, FOOD_HOST, BEAUTY_HOST, PET_HOST])
 
     # --- what another integration is told the product is -------------------
     from homebasket.api import HomeBasketAPI
